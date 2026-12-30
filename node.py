@@ -73,6 +73,8 @@ class Node:
             self._enqueue(peer, kind, data)
 
     def say(self, text):
+        if not isinstance(text, str):
+            raise ValueError("chat text must be a string")
         with self.lock:
             self.lamport += 1
             self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
@@ -143,6 +145,9 @@ class Node:
         self.store[key].append(version)
 
     def put(self, key, value, context):
+        if (not isinstance(context, dict)
+                or any(type(count) is not int or count < 0 for count in context.values())):
+            raise ValueError("context must be a vector of nonnegative integers")
         with self.lock:
             clock = {name: count for name, count in context.items() if count}
             counter = max(clock.get(NODE_ID, 0), self.write_counters[key]) + 1
@@ -209,17 +214,20 @@ NODE = Node()
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
         try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             pass  # Sender will retry the same event ID if the reply was lost.
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        if not isinstance(data, dict):
+            raise ValueError("JSON object required")
+        return data
 
     def do_GET(self):
         if self.path == "/health":
