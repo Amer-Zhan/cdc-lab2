@@ -25,6 +25,8 @@ class Node:
         self.lamport = 0
         self.vc = {}
         self.messages = []
+        self.seen = defaultdict(int)
+        self.pending = []
         self.seq = 0
         self.received = set()
         self.channels = {peer: queue.Queue() for peer in PEERS}
@@ -66,8 +68,11 @@ class Node:
             self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
             msg = {"text": text, "from": NODE_ID, "lamport": self.lamport,
                    "vc": dict(self.vc)}
+            msg["seen"] = dict(self.seen)
             self.messages.append(msg)
+            self.seen[NODE_ID] += 1
             self._broadcast("chat", msg)
+            self._drain_pending()
             return copy.deepcopy(msg)
 
     def receive(self, envelope):
@@ -80,12 +85,31 @@ class Node:
 
     def _receive_event(self, envelope):
         if envelope["kind"] == "chat":
-            msg = envelope["data"]
-            self.lamport = max(self.lamport, msg["lamport"]) + 1
-            for name, count in msg["vc"].items():
-                self.vc[name] = max(count, self.vc.get(name, 0))
-            self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
-            self.messages.append(msg)
+            self.pending.append(envelope["data"])
+            self._drain_pending()
+
+    def _ready(self, msg):
+        return all(self.seen[name] >= count for name, count in msg["seen"].items())
+
+    def _deliver(self, msg):
+        self.lamport = max(self.lamport, msg["lamport"]) + 1
+        for name, count in msg["vc"].items():
+            self.vc[name] = max(count, self.vc.get(name, 0))
+        self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
+        self.messages.append(msg)
+        self.seen[msg["from"]] += 1
+
+    def _drain_pending(self):
+        # A newly delivered prerequisite can unlock multiple waiting messages.
+        while True:
+            for i, msg in enumerate(self.pending):
+                if self._ready(msg):
+                    self.pending.pop(i)
+                    self._deliver(msg)
+                    break
+            else:
+                return
+
 
 
 NODE = Node()
