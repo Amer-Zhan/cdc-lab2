@@ -1,10 +1,88 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""A three-node logical-clock service, using only the Python standard library."""
+import copy
 import json
 import os
+import queue
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = {address.rsplit(":", 1)[0]: address
+         for address in os.environ["PEERS"].split(",") if address}
+HOST = os.environ.get("LISTEN_HOST", "0.0.0.0")
+PORT = int(os.environ.get("LISTEN_PORT", "8000"))
+
+
+class Node:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.lamport = 0
+        self.messages = []
+        self.seq = 0
+        self.received = set()
+        self.channels = {peer: queue.Queue() for peer in PEERS}
+        for peer, address in PEERS.items():
+            threading.Thread(target=self._send, args=(peer, address),
+                             daemon=True).start()
+
+    def _send(self, peer, address):
+        """One reliable FIFO channel per peer, independent of other peers."""
+        outbox = self.channels[peer]
+        while True:
+            payload = outbox.get()
+            request = urllib.request.Request(
+                f"http://{address}/internal", json.dumps(payload).encode(),
+                {"Content-Type": "application/json"}, method="POST")
+            while True:
+                try:
+                    with urllib.request.urlopen(request, timeout=0.6) as response:
+                        if response.status == 200:
+                            break
+                except (OSError, urllib.error.URLError):
+                    pass
+                time.sleep(0.08)
+            outbox.task_done()
+
+    def _enqueue(self, peer, kind, data):
+        # Caller holds the state lock. Queue insertion orders all channel events.
+        self.seq += 1
+        self.channels[peer].put({"id": f"{NODE_ID}:{self.seq}", "source": NODE_ID,
+                                 "kind": kind, "data": copy.deepcopy(data)})
+
+    def _broadcast(self, kind, data):
+        for peer in PEERS:
+            self._enqueue(peer, kind, data)
+
+    def say(self, text):
+        with self.lock:
+            self.lamport += 1
+            msg = {"text": text, "from": NODE_ID, "lamport": self.lamport}
+            self.messages.append(msg)
+            self._broadcast("chat", msg)
+            return copy.deepcopy(msg)
+
+    def receive(self, envelope):
+        with self.lock:
+            event_id = envelope["id"]
+            if event_id in self.received:
+                return
+            self._receive_event(envelope)
+            self.received.add(event_id)
+
+    def _receive_event(self, envelope):
+        if envelope["kind"] == "chat":
+            msg = envelope["data"]
+            self.lamport = max(self.lamport, msg["lamport"]) + 1
+            self.messages.append(msg)
+
+
+NODE = Node()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -14,7 +92,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # Sender will retry the same event ID if the reply was lost.
 
     def body(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
@@ -22,16 +103,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        if self.path == "/log":
+            with NODE.lock:
+                result = {"messages": copy.deepcopy(NODE.messages)}
+            return self.reply(200, result)
+        self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        try:
+            if self.path == "/say":
+                return self.reply(200, NODE.say(self.body()["text"]))
+            if self.path == "/internal":
+                NODE.receive(self.body())
+                return self.reply(200, {"ok": True})
+            self.reply(404, {"error": "not implemented"})
+        except (KeyError, ValueError, TypeError):
+            self.reply(400, {"error": "invalid request"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+if __name__ == "__main__":
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
