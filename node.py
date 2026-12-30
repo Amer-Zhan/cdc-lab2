@@ -35,6 +35,8 @@ class Node:
         self.pending = []
         self.store = defaultdict(list)
         self.write_counters = defaultdict(int)
+        self.balance = 1000
+        self.snapshots = {}
         self.seq = 0
         self.received = set()
         self.channels = {peer: queue.Queue() for peer in PEERS}
@@ -98,6 +100,14 @@ class Node:
         elif envelope["kind"] == "version":
             data = envelope["data"]
             self._merge_version(data["key"], data["version"])
+        elif envelope["kind"] == "transfer":
+            amount = envelope["data"]["amount"]
+            source = envelope["source"]
+            self._accept_transfer(source, amount)
+        elif envelope["kind"] == "marker":
+            self._marker(envelope["data"]["id"], envelope["source"])
+        else:
+            raise ValueError("unknown internal event")
 
     def _ready(self, msg):
         return all(self.seen[name] >= count for name, count in msg["seen"].items())
@@ -148,6 +158,50 @@ class Node:
             return copy.deepcopy(self.store.get(key, []))
 
 
+    def transfer(self, target, amount):
+        if target not in PEERS or type(amount) is not int or amount <= 0:
+            raise ValueError("invalid transfer")
+        with self.lock:
+            self.balance -= amount
+            self._enqueue(target, "transfer", {"amount": amount})
+            return {"ok": True}
+
+    def _accept_transfer(self, source, amount):
+        # Record incoming money only on channels whose marker has not arrived.
+        for snap in self.snapshots.values():
+            if source in snap["open"]:
+                snap["in_flight"][source].append(amount)
+        self.balance += amount
+
+    def _record_snapshot(self, sid):
+        self.snapshots[sid] = {
+            "balance": self.balance,
+            "in_flight": {peer: [] for peer in PEERS},
+            "open": set(PEERS),
+        }
+        # Enqueue all markers before unlocking: later transfers cannot overtake them.
+        self._broadcast("marker", {"id": sid})
+
+    def snapshot(self):
+        with self.lock:
+            sid = uuid.uuid4().hex
+            self._record_snapshot(sid)
+            return sid
+
+    def _marker(self, sid, source):
+        if sid not in self.snapshots:
+            self._record_snapshot(sid)
+        self.snapshots[sid]["open"].discard(source)
+
+    def snapshot_result(self, sid):
+        with self.lock:
+            snap = self.snapshots.get(sid)
+            if snap is None:
+                return None
+            return {"done": not snap["open"], "balance": snap["balance"],
+                    "in_flight": copy.deepcopy(snap["in_flight"])}
+
+
 
 NODE = Node()
 
@@ -174,6 +228,13 @@ class Handler(BaseHTTPRequestHandler):
             with NODE.lock:
                 result = {"messages": copy.deepcopy(NODE.messages)}
             return self.reply(200, result)
+        if self.path == "/balance":
+            with NODE.lock:
+                balance = NODE.balance
+            return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            result = NODE.snapshot_result(self.path[len("/snapshot/"):])
+            return self.reply(200, result) if result is not None else self.reply(404, {"error": "unknown snapshot"})
         if self.path.startswith("/kv/"):
             key = urllib.parse.unquote(self.path[4:])
             return self.reply(200, {"versions": NODE.get(key)})
@@ -183,6 +244,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path == "/say":
                 return self.reply(200, NODE.say(self.body()["text"]))
+            if self.path == "/transfer":
+                data = self.body()
+                return self.reply(200, NODE.transfer(data["to"], data["amount"]))
+            if self.path == "/snapshot":
+                return self.reply(200, {"id": NODE.snapshot()})
             if self.path == "/internal":
                 NODE.receive(self.body())
                 return self.reply(200, {"ok": True})
