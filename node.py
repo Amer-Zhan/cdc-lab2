@@ -19,6 +19,12 @@ HOST = os.environ.get("LISTEN_HOST", "0.0.0.0")
 PORT = int(os.environ.get("LISTEN_PORT", "8000"))
 
 
+def before(x, y):
+    names = x.keys() | y.keys()
+    return (all(x.get(n, 0) <= y.get(n, 0) for n in names)
+            and any(x.get(n, 0) < y.get(n, 0) for n in names))
+
+
 class Node:
     def __init__(self):
         self.lock = threading.RLock()
@@ -27,6 +33,8 @@ class Node:
         self.messages = []
         self.seen = defaultdict(int)
         self.pending = []
+        self.store = defaultdict(list)
+        self.write_counters = defaultdict(int)
         self.seq = 0
         self.received = set()
         self.channels = {peer: queue.Queue() for peer in PEERS}
@@ -87,6 +95,9 @@ class Node:
         if envelope["kind"] == "chat":
             self.pending.append(envelope["data"])
             self._drain_pending()
+        elif envelope["kind"] == "version":
+            data = envelope["data"]
+            self._merge_version(data["key"], data["version"])
 
     def _ready(self, msg):
         return all(self.seen[name] >= count for name, count in msg["seen"].items())
@@ -109,6 +120,32 @@ class Node:
                     break
             else:
                 return
+
+
+    def _merge_version(self, key, version):
+        clock = version["vc"]
+        self.write_counters[key] = max(self.write_counters[key], clock.get(NODE_ID, 0))
+        current = self.store[key]
+        # Reject a duplicate or a version dominated by a known newer version.
+        if any(v["vc"] == clock or before(clock, v["vc"]) for v in current):
+            return
+        self.store[key] = [v for v in current if not before(v["vc"], clock)]
+        self.store[key].append(version)
+
+    def put(self, key, value, context):
+        with self.lock:
+            clock = {name: count for name, count in context.items() if count}
+            counter = max(clock.get(NODE_ID, 0), self.write_counters[key]) + 1
+            clock[NODE_ID] = counter
+            self.write_counters[key] = counter
+            version = {"value": value, "vc": clock}
+            self._merge_version(key, version)
+            self._broadcast("version", {"key": key, "version": version})
+            return copy.deepcopy(version)
+
+    def get(self, key):
+        with self.lock:
+            return copy.deepcopy(self.store.get(key, []))
 
 
 
@@ -137,6 +174,9 @@ class Handler(BaseHTTPRequestHandler):
             with NODE.lock:
                 result = {"messages": copy.deepcopy(NODE.messages)}
             return self.reply(200, result)
+        if self.path.startswith("/kv/"):
+            key = urllib.parse.unquote(self.path[4:])
+            return self.reply(200, {"versions": NODE.get(key)})
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
@@ -151,6 +191,13 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {"error": "invalid request"})
 
     def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            try:
+                data = self.body()
+                key = urllib.parse.unquote(self.path[4:])
+                return self.reply(200, NODE.put(key, data["value"], data.get("context", {})))
+            except (KeyError, ValueError, TypeError):
+                return self.reply(400, {"error": "invalid request"})
         self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
