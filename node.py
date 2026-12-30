@@ -23,6 +23,7 @@ class Node:
     def __init__(self):
         self.lock = threading.RLock()
         self.lamport = 0
+        self.vc = {}
         self.messages = []
         self.seq = 0
         self.received = set()
@@ -62,7 +63,9 @@ class Node:
     def say(self, text):
         with self.lock:
             self.lamport += 1
-            msg = {"text": text, "from": NODE_ID, "lamport": self.lamport}
+            self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
+            msg = {"text": text, "from": NODE_ID, "lamport": self.lamport,
+                   "vc": dict(self.vc)}
             self.messages.append(msg)
             self._broadcast("chat", msg)
             return copy.deepcopy(msg)
@@ -79,6 +82,9 @@ class Node:
         if envelope["kind"] == "chat":
             msg = envelope["data"]
             self.lamport = max(self.lamport, msg["lamport"]) + 1
+            for name, count in msg["vc"].items():
+                self.vc[name] = max(count, self.vc.get(name, 0))
+            self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
             self.messages.append(msg)
 
 
